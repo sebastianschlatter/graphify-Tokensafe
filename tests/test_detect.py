@@ -3209,3 +3209,56 @@ def test_sensitive_env_template_inside_secrets_dir_still_dropped(path):
     """Stage 1 dir guard runs before the Stage 2 template exemption: anything
     under a secrets/credentials dir stays excluded, template suffix or not."""
     assert _is_sensitive(Path(path)), f"{path} is under a secrets dir, must stay excluded (#2184)"
+
+def test_nested_gitignore_applies_when_patterns_grow_mid_walk(tmp_path):
+    """Patterns from a nested .gitignore are appended while the walk is already
+    running, so any per-scan caching of the parsed pattern list must invalidate
+    when the list grows.
+
+    The root .gitignore matters: it makes the parse cache fill up early, before
+    the walk reaches pkg/sub. Without a root pattern _is_ignored returns before
+    touching the cache and the bug cannot reproduce.
+    """
+    (tmp_path / ".gitignore").write_text("*.log\n")
+    (tmp_path / "root.log").write_text("noise")
+    (tmp_path / "keep.py").write_text("x = 1")
+
+    deep = tmp_path / "pkg" / "sub"
+    deep.mkdir(parents=True)
+    (deep / "kept.py").write_text("y = 2")
+    (deep / "skipped.py").write_text("z = 3")
+    (deep / ".gitignore").write_text("skipped.py\n")
+
+    result = detect(tmp_path)
+    all_files = [f for files in result["files"].values() for f in files]
+
+    assert not any("root.log" in f for f in all_files)   # root pattern still applies
+    assert any("keep.py" in f for f in all_files)
+    assert any("kept.py" in f for f in all_files)
+    assert not any("skipped.py" in f for f in all_files)  # nested pattern applies too
+
+
+def test_prepared_pattern_cache_is_not_shared_across_pattern_lists(tmp_path):
+    """A shared _cache must not serve one pattern list's parse to another.
+
+    The per-scan parse cache is keyed on the pattern list, not just on its
+    length: detect() only ever grows one list (so length alone suffices there),
+    but _is_ignored takes both `patterns` and `_cache` as arguments, so any
+    other caller can hand it two different lists of equal length. Keyed on
+    length alone, the second call silently matches against the first list's
+    patterns.
+    """
+    (tmp_path / "a.log").write_text("noise")
+    (tmp_path / "b.tmp").write_text("noise")
+    (tmp_path / "c.log").write_text("noise")
+
+    logs = [(tmp_path, "*.log")]
+    temps = [(tmp_path, "*.tmp")]
+    cache: dict = {}
+
+    # First call fills the parse cache from `logs`.
+    assert _is_ignored(tmp_path / "a.log", tmp_path, logs, _cache=cache) is True
+
+    # Same length, different contents: `temps` must be parsed on its own.
+    assert _is_ignored(tmp_path / "b.tmp", tmp_path, temps, _cache=cache) is True
+    assert _is_ignored(tmp_path / "c.log", tmp_path, temps, _cache=cache) is False
